@@ -1,0 +1,5 @@
+{
+  "minMuleVersion": "4.4.0",
+  "name": "salesforce-account-sapi",
+  "secureProperties": ["sf.username", "sf.password", "sf.token", "sf.prod.username", "sf.prod.password", "sf.prod.token"]
+}

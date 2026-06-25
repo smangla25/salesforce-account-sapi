@@ -1,0 +1,14 @@
+http:
+  port: "8081"
+  host: "0.0.0.0"
+salesforce:
+  username: "${secure::sf.username}"
+  password: "${secure::sf.password}"
+  token: "${secure::sf.token}"
+  url: "https://test.salesforce.com"
+  version: "57.0"
+api:
+  soql:
+    maxResults: "100"
+log:
+  level: "INFO"

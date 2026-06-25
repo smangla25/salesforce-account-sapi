@@ -1,0 +1,414 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:salesforce="http://www.mulesoft.org/schema/mule/salesforce"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/salesforce http://www.mulesoft.org/schema/mule/salesforce/current/mule-salesforce.xsd
+        http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
+
+  <!-- ============================================================
+       GET /api/v1/accounts  — Query accounts by filter
+       ============================================================ -->
+  <flow name="get-accounts-flow">
+    <http:listener config-ref="HTTP_Listener_Config" path="/api/v1/accounts" allowedMethods="GET"/>
+
+    <!-- Correlation ID -->
+    <set-variable variableName="correlationId"
+      value="#[attributes.headers['X-Correlation-ID'] default uuid()]"
+      doc:name="Set Correlation ID"/>
+
+    <!-- GAP-1 (MEDIUM): X-Correlation-ID is read and stored in vars but
+         it is NOT set back into the response headers.
+         AC-05 requires it to be returned in every response. -->
+
+    <logger level="INFO"
+      message='#["[" ++ vars.correlationId ++ "] GET /api/v1/accounts — received. filters: industry=" ++ (attributes.queryParams.industry default "*") ++ " city=" ++ (attributes.queryParams.billingCity default "*")]'
+      doc:name="Log Request"/>
+
+    <!-- Validate at least one filter param -->
+    <choice doc:name="At least one param?">
+      <when expression="#[attributes.queryParams.industry? or attributes.queryParams.billingCity? or attributes.queryParams.accountType? or attributes.queryParams.name?]">
+
+        <!-- Build SOQL -->
+        <set-variable variableName="soqlQuery" doc:name="Build SOQL"
+          value='#[
+            "SELECT Id, Name, Industry, BillingCity, Type, Phone, Website, AnnualRevenue, CreatedDate, LastModifiedDate FROM Account WHERE " ++
+            (
+              (if (attributes.queryParams.industry?) "Industry = &apos;" ++ attributes.queryParams.industry ++ "&apos;" else "") ++
+              (if (attributes.queryParams.billingCity?) (if (attributes.queryParams.industry?) " AND " else "") ++ "BillingCity = &apos;" ++ attributes.queryParams.billingCity ++ "&apos;" else "") ++
+              (if (attributes.queryParams.accountType?) (if (attributes.queryParams.industry? or attributes.queryParams.billingCity?) " AND " else "") ++ "Type = &apos;" ++ attributes.queryParams.accountType ++ "&apos;" else "") ++
+              (if (attributes.queryParams.name?) (if (attributes.queryParams.industry? or attributes.queryParams.billingCity? or attributes.queryParams.accountType?) " AND " else "") ++ "Name LIKE &apos;%" ++ attributes.queryParams.name ++ "%&apos;" else "")
+            ) ++
+            " LIMIT " ++ p(&apos;api.soql.maxResults&apos;)
+          ]'/>
+
+        <!-- GAP-2 (HIGH): Salesforce query connector does not have a timeout configured.
+             Design specifies salesforce.timeout = 10000ms.
+             Default connector socket timeout is 60000ms — violates NFR-03. -->
+        <salesforce:query config-ref="Salesforce_Config"
+          doc:name="Query Salesforce"
+          target="sfRecords">
+          <salesforce:salesforce-query>#[vars.soqlQuery]</salesforce:salesforce-query>
+        </salesforce:query>
+
+        <!-- Transform SF records to API response -->
+        <ee:transform doc:name="Map to Response">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+  accounts: vars.sfRecords map (acct) -> {
+    id: acct.Id,
+    name: acct.Name,
+    industry: acct.Industry,
+    billingCity: acct.BillingCity default null,
+    accountType: acct.Type default null,
+    phone: acct.Phone default null,
+    website: acct.Website default null,
+    annualRevenue: acct.AnnualRevenue as Number default null,
+    createdDate: acct.CreatedDate as String,
+    lastModifiedDate: acct.LastModifiedDate as String
+  },
+  totalSize: sizeOf(vars.sfRecords),
+  done: true
+}]]></ee:set-payload>
+          </ee:message>
+        </ee:transform>
+
+        <set-variable variableName="httpStatus" value="200" doc:name="Set HTTP 200"/>
+      </when>
+      <otherwise>
+        <ee:transform doc:name="400 Missing Params">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+  errorCode: "MISSING_FILTER_PARAMS",
+  message: "At least one filter parameter is required: industry, billingCity, accountType, name",
+  correlationId: vars.correlationId
+}]]></ee:set-payload>
+          </ee:message>
+        </ee:transform>
+        <set-variable variableName="httpStatus" value="400" doc:name="Set HTTP 400"/>
+      </otherwise>
+    </choice>
+
+    <!-- GAP-3 (CRITICAL): http:listener is self-closing — no <http:response statusCode> element.
+         vars.httpStatus is set to 200/400 above but the listener never reads it.
+         All responses from this flow return HTTP 200 regardless of outcome.
+         This breaks AC-01 error path (should return 400 with no params). -->
+    <http:listener config-ref="HTTP_Listener_Config" path="/api/v1/accounts" allowedMethods="GET"/>
+
+    <error-handler>
+      <on-error-propagate type="SALESFORCE:CONNECTIVITY, SALESFORCE:TIMEOUT">
+        <ee:transform doc:name="503 SF Unavailable">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ errorCode: "SALESFORCE_UNAVAILABLE", message: "Salesforce is temporarily unavailable", correlationId: vars.correlationId }]]></ee:set-payload>
+          </ee:message>
+        </ee:transform>
+        <set-variable variableName="httpStatus" value="503" doc:name="Set HTTP 503"/>
+      </on-error-propagate>
+      <on-error-propagate type="ANY">
+        <ee:transform doc:name="500 Internal">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ errorCode: "INTERNAL_ERROR", message: "An unexpected error occurred", correlationId: vars.correlationId }]]></ee:set-payload>
+          </ee:message>
+        </ee:transform>
+        <set-variable variableName="httpStatus" value="500" doc:name="Set HTTP 500"/>
+      </on-error-propagate>
+    </error-handler>
+  </flow>
+
+  <!-- ============================================================
+       GET /api/v1/accounts/{sfAccountId}  — Single account lookup
+       ============================================================ -->
+  <flow name="get-account-by-id-flow">
+    <http:listener config-ref="HTTP_Listener_Config" path="/api/v1/accounts/{sfAccountId}" allowedMethods="GET"/>
+
+    <set-variable variableName="correlationId"
+      value="#[attributes.headers['X-Correlation-ID'] default uuid()]"
+      doc:name="Set Correlation ID"/>
+
+    <logger level="INFO"
+      message='#["[" ++ vars.correlationId ++ "] GET /api/v1/accounts/" ++ attributes.uriParams.sfAccountId ++ " — received"]'
+      doc:name="Log Request"/>
+
+    <salesforce:retrieve config-ref="Salesforce_Config"
+      type="Account"
+      doc:name="Retrieve Account by ID"
+      target="sfAccount">
+      <salesforce:ids><![CDATA[#[[attributes.uriParams.sfAccountId]]]]></salesforce:ids>
+    </salesforce:retrieve>
+
+    <choice doc:name="Account found?">
+      <when expression="#[!isEmpty(vars.sfAccount)]">
+        <ee:transform doc:name="Map to Response">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var acct = vars.sfAccount[0]
+---
+{
+  id: acct.Id,
+  name: acct.Name,
+  industry: acct.Industry,
+  billingCity: acct.BillingCity default null,
+  accountType: acct.Type default null,
+  phone: acct.Phone default null,
+  website: acct.Website default null,
+  annualRevenue: acct.AnnualRevenue as Number default null,
+  createdDate: acct.CreatedDate as String,
+  lastModifiedDate: acct.LastModifiedDate as String
+}]]></ee:set-payload>
+          </ee:message>
+        </ee:transform>
+        <set-variable variableName="httpStatus" value="200" doc:name="Set HTTP 200"/>
+      </when>
+      <otherwise>
+        <ee:transform doc:name="404 Not Found">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ errorCode: "ACCOUNT_NOT_FOUND", message: "Account " ++ attributes.uriParams.sfAccountId ++ " does not exist in Salesforce", correlationId: vars.correlationId }]]></ee:set-payload>
+          </ee:message>
+        </ee:transform>
+        <set-variable variableName="httpStatus" value="404" doc:name="Set HTTP 404"/>
+      </otherwise>
+    </choice>
+
+    <error-handler>
+      <on-error-propagate type="SALESFORCE:CONNECTIVITY, SALESFORCE:TIMEOUT">
+        <ee:transform doc:name="503">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ errorCode: "SALESFORCE_UNAVAILABLE", message: "Salesforce is temporarily unavailable", correlationId: vars.correlationId }]]></ee:set-payload>
+          </ee:message>
+        </ee:transform>
+        <set-variable variableName="httpStatus" value="503"/>
+      </on-error-propagate>
+      <on-error-propagate type="ANY">
+        <ee:transform doc:name="500">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ errorCode: "INTERNAL_ERROR", message: "An unexpected error occurred", correlationId: vars.correlationId }]]></ee:set-payload>
+          </ee:message>
+        </ee:transform>
+        <set-variable variableName="httpStatus" value="500"/>
+      </on-error-propagate>
+    </error-handler>
+  </flow>
+
+  <!-- ============================================================
+       POST /api/v1/accounts  — Create or Upsert account
+       ============================================================ -->
+  <flow name="post-accounts-flow">
+    <http:listener config-ref="HTTP_Listener_Config" path="/api/v1/accounts" allowedMethods="POST"
+      doc:name="POST /api/v1/accounts"/>
+
+    <set-variable variableName="correlationId"
+      value="#[attributes.headers['X-Correlation-ID'] default uuid()]"
+      doc:name="Set Correlation ID"/>
+
+    <!-- GAP-4 (MEDIUM): annualRevenue is logged directly from the payload.
+         Design spec §7 states no revenue values in any log entry.
+         This leaks financial data to Splunk/CloudWatch on every POST. -->
+    <logger level="INFO"
+      message='#["[" ++ vars.correlationId ++ "] POST /api/v1/accounts — received. name=" ++ (payload.name default "") ++ " industry=" ++ (payload.industry default "") ++ " annualRevenue=" ++ (payload.annualRevenue default "" as String)]'
+      doc:name="Log Request"/>
+
+    <!-- Field Validation -->
+    <set-variable variableName="validationErrors" value="#[[]]" doc:name="Init validation errors"/>
+
+    <choice doc:name="name present?">
+      <when expression="#[payload.name? and payload.name != '']">
+        <!-- name is valid -->
+      </when>
+      <otherwise>
+        <set-variable variableName="validationErrors"
+          value='#[vars.validationErrors ++ [{field: "name", message: "name is required and must be non-empty"}]]'
+          doc:name="Add name error"/>
+      </otherwise>
+    </choice>
+
+    <set-variable variableName="allowedIndustries"
+      value="#[['Technology', 'Healthcare', 'Finance', 'Retail', 'Manufacturing', 'Other']]"
+      doc:name="Allowed industries"/>
+
+    <choice doc:name="industry valid?">
+      <when expression="#[payload.industry? and vars.allowedIndustries contains payload.industry]">
+        <!-- industry valid -->
+      </when>
+      <otherwise>
+        <set-variable variableName="validationErrors"
+          value='#[vars.validationErrors ++ [{field: "industry", message: "industry must be one of: Technology, Healthcare, Finance, Retail, Manufacturing, Other"}]]'
+          doc:name="Add industry error"/>
+      </otherwise>
+    </choice>
+
+    <choice doc:name="Any validation errors?">
+      <when expression="#[!isEmpty(vars.validationErrors)]">
+        <ee:transform doc:name="400 Validation Error">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ errorCode: "INVALID_ACCOUNT_DATA", message: "Request validation failed", validationErrors: vars.validationErrors, correlationId: vars.correlationId }]]></ee:set-payload>
+          </ee:message>
+        </ee:transform>
+        <set-variable variableName="httpStatus" value="400"/>
+      </when>
+      <otherwise>
+        <!-- Upsert or Create path -->
+        <choice doc:name="externalAccountId present?">
+          <when expression="#[payload.externalAccountId?]">
+            <!-- Upsert via External ID -->
+            <ee:transform doc:name="Build SF Upsert Payload">
+              <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/java
+---
+[{
+  Name: payload.name,
+  Industry: payload.industry,
+  (BillingCity: payload.billingCity) if payload.billingCity?,
+  (Type: payload.accountType) if payload.accountType?,
+  (Phone: payload.phone) if payload.phone?,
+  (Website: payload.website) if payload.website?,
+  (AnnualRevenue: payload.annualRevenue as Number) if payload.annualRevenue?,
+  External_Account_ID__c: payload.externalAccountId
+}]]]></ee:set-payload>
+              </ee:message>
+            </ee:transform>
+
+            <!-- GAP-5 (HIGH): No error handler for SALESFORCE:INVALID_FIELD_VALUE or
+                 4xx Salesforce errors on upsert (duplicate rules, required field missing at SF level).
+                 Design spec §5 requires HTTP 422 SALESFORCE_VALIDATION_ERROR for SF 4xx.
+                 Currently only CONNECTIVITY/TIMEOUT are caught — SF 4xx propagates as unhandled
+                 and returns HTTP 500 INTERNAL_ERROR instead of 422. -->
+            <salesforce:upsert config-ref="Salesforce_Config"
+              externalIdFieldName="External_Account_ID__c"
+              type="Account"
+              doc:name="Upsert Account"
+              target="upsertResult"/>
+
+            <choice doc:name="Created or Updated?">
+              <when expression="#[vars.upsertResult[0].created]">
+                <ee:transform doc:name="201 Created">
+                  <ee:message>
+                    <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ sfAccountId: vars.upsertResult[0].id, externalAccountId: payload.externalAccountId, action: "CREATED", correlationId: vars.correlationId }]]></ee:set-payload>
+                  </ee:message>
+                </ee:transform>
+                <set-variable variableName="httpStatus" value="201"/>
+              </when>
+              <otherwise>
+                <ee:transform doc:name="200 Updated">
+                  <ee:message>
+                    <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ sfAccountId: vars.upsertResult[0].id, externalAccountId: payload.externalAccountId, action: "UPDATED", correlationId: vars.correlationId }]]></ee:set-payload>
+                  </ee:message>
+                </ee:transform>
+                <set-variable variableName="httpStatus" value="200"/>
+              </otherwise>
+            </choice>
+          </when>
+          <otherwise>
+            <!-- Create new Account -->
+            <ee:transform doc:name="Build SF Create Payload">
+              <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/java
+---
+[{
+  Name: payload.name,
+  Industry: payload.industry,
+  (BillingCity: payload.billingCity) if payload.billingCity?,
+  (Type: payload.accountType) if payload.accountType?,
+  (Phone: payload.phone) if payload.phone?,
+  (Website: payload.website) if payload.website?,
+  (AnnualRevenue: payload.annualRevenue as Number) if payload.annualRevenue?
+}]]]></ee:set-payload>
+              </ee:message>
+            </ee:transform>
+
+            <salesforce:create config-ref="Salesforce_Config"
+              type="Account"
+              doc:name="Create Account"
+              target="createResult"/>
+
+            <ee:transform doc:name="201 Created">
+              <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ sfAccountId: vars.createResult[0].id, action: "CREATED", correlationId: vars.correlationId }]]></ee:set-payload>
+              </ee:message>
+            </ee:transform>
+            <set-variable variableName="httpStatus" value="201"/>
+          </otherwise>
+        </choice>
+      </otherwise>
+    </choice>
+
+    <error-handler>
+      <on-error-propagate type="SALESFORCE:CONNECTIVITY, SALESFORCE:TIMEOUT">
+        <ee:transform doc:name="503">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ errorCode: "SALESFORCE_UNAVAILABLE", message: "Salesforce is temporarily unavailable", correlationId: vars.correlationId }]]></ee:set-payload>
+          </ee:message>
+        </ee:transform>
+        <set-variable variableName="httpStatus" value="503"/>
+      </on-error-propagate>
+      <on-error-propagate type="ANY">
+        <ee:transform doc:name="500">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ errorCode: "INTERNAL_ERROR", message: "An unexpected error occurred", correlationId: vars.correlationId }]]></ee:set-payload>
+          </ee:message>
+        </ee:transform>
+        <set-variable variableName="httpStatus" value="500"/>
+      </on-error-propagate>
+    </error-handler>
+  </flow>
+
+  <!-- Health check -->
+  <flow name="get-health-flow">
+    <http:listener config-ref="HTTP_Listener_Config" path="/api/v1/health" allowedMethods="GET"
+      doc:name="GET /api/v1/health"/>
+    <ee:transform doc:name="Health Response">
+      <ee:message>
+        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ status: "UP", api: "salesforce-account-sapi", version: "1.0.0", timestamp: now() as String }]]></ee:set-payload>
+      </ee:message>
+    </ee:transform>
+  </flow>
+
+</mule>
